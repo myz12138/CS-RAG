@@ -157,6 +157,7 @@ def normalize_query_items(dataset, query_items, id2qa=None):
                 "question": q,
                 "ground_truth_answer": ans,
                 "query_plan": qp,
+                "planner_tokens": it.get("planner_tokens"),
                 "context_titles": (id2qa.get(qid, {}) or {}).get("context_titles"),
                 "context_passages": (id2qa.get(qid, {}) or {}).get("context_passages"),
             }
@@ -319,7 +320,7 @@ def has_token_overlap(a, b):
     tb = [t for t in (b or "").lower().split() if t]
     return len(set(ta) & set(tb)) > 0
 
-def map_query_entities(query_triples, entity_names, allowed_entity_ids=None):
+def map_query_entities(query_triples, entity_names):
     """Match explicit query entities to KG entities by token overlap."""
     ents = set()
     for qt in query_triples:
@@ -334,8 +335,6 @@ def map_query_entities(query_triples, entity_names, allowed_entity_ids=None):
     for qe in ents:
         scored = []
         for idx, name in enumerate(entity_names):
-            if allowed_entity_ids is not None and idx not in allowed_entity_ids:
-                continue
             if not has_token_overlap(qe, name):
                 continue
             s = str_sim(qe, name)
@@ -488,36 +487,7 @@ def rerank_select_topn(reranker, question, query_triple, candidates, top_n=TOP_N
 def process_item(item, entities, entity_names, triple_info, out_index, in_index, client):
     question = item["question"]
     qtriples = item["query_plan"]
-    allowed_tids = None
-    allowed_entities = None
-    if DATASET in ("2wiki", "hotpotqa", "musique"):
-        titles = item.get("context_titles")
-        if titles is None:
-            raw = load_raw_dataset_id2qa(DATASET, RAW_DATA_JSON)
-            titles = raw.get(str(item["id"]), {}).get("context_titles")
-        if titles is None:
-            raise ValueError(f"Missing candidate passages for query {item['id']}")
-        titles = set(titles)
-        allowed_tids = {i for i, tr in enumerate(triple_info) if tr.get("title") in titles}
-        if DATASET == "musique":
-            passages = item.get("context_passages")
-            if passages is None:
-                raw = load_raw_dataset_id2qa(DATASET, RAW_DATA_JSON)
-                passages = raw.get(str(item["id"]), {}).get("context_passages")
-            if passages is None:
-                raise ValueError(f"Missing MuSiQue paragraphs for query {item['id']}")
-            by_title = defaultdict(list)
-            for passage in passages:
-                text = " ".join(re.findall(r"\w+", str(passage.get("paragraph_text") or "").casefold()))
-                by_title[str(passage.get("title") or "").strip()].append(f" {text} ")
-            allowed_tids = {tid for tid in allowed_tids if triple_info[tid].get("evidence") and any(
-                " " + " ".join(re.findall(r"\w+", str(triple_info[tid]["evidence"]).casefold())) + " " in text
-                for text in by_title[triple_info[tid]["title"]])}
-        allowed_entities = set()
-        for tid in allowed_tids:
-            allowed_entities.update([triple_info[tid]["head_id"], triple_info[tid]["tail_id"]])
-
-    known_entities, emap = map_query_entities(qtriples, entity_names, allowed_entities)
+    known_entities, emap = map_query_entities(qtriples, entity_names)
     support = defaultdict(list)
     rel_score_selected_map = defaultdict(dict)
     rerank_score_selected_map = defaultdict(dict)
@@ -533,8 +503,6 @@ def process_item(item, entities, entity_names, triple_info, out_index, in_index,
         cand_ids_all = set()
         for nid in anchor_nodes:
             cand_ids_all.update(get_1hop_triples(nid, out_index, in_index))
-        if allowed_tids is not None:
-            cand_ids_all &= allowed_tids
         if fixed_ids is not None:
             hb, tb = fixed_ids
             cand_ids_all = {tid for tid in cand_ids_all if
@@ -753,6 +721,7 @@ def process_item(item, entities, entity_names, triple_info, out_index, in_index,
             for v, per_qi in var_candidates_per_triple.items() if per_qi},
         "triples_debug": [triples_debug[qi] for qi in sorted(triples_debug)]}
     return {"id": item["id"], "question": question, "ground_truth_answer": item.get("ground_truth_answer"),
+        "planner_tokens": item.get("planner_tokens"),
         "query_plan": qtriples, "evidence_triples": evidence_triples, "support": support_list, "debug": debug_info}
 
 

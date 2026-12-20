@@ -293,6 +293,7 @@ def _normalize_triples(triples_raw):
 def get_query_plan_with_retry(question, client, max_retries=3):
     user_content = f"Question: {question}\nOutput:"
     user_content += f"\nUse exactly {RELATION_VARIANTS} distinct relation_variants per triple, including the canonical relation first."
+    planner_tokens = 0
     for attempt in range(max_retries):
         try:
             resp = client.chat.completions.create(
@@ -305,6 +306,9 @@ def get_query_plan_with_retry(question, client, max_retries=3):
                 temperature=0.0,
                 timeout=30.0,
             )
+            used = getattr(getattr(resp, "usage", None), "total_tokens", None)
+            if planner_tokens is not None:
+                planner_tokens = planner_tokens + used if used is not None else None
             content = resp.choices[0].message.content
             data = json.loads(content)
 
@@ -318,15 +322,15 @@ def get_query_plan_with_retry(question, client, max_retries=3):
                         break
 
             if triples_raw is None:
-                return []
+                return [], planner_tokens
 
-            return _normalize_triples(triples_raw)
+            return _normalize_triples(triples_raw), planner_tokens
 
         except Exception as e:
             print(f"[Warn] LLM failed (attempt {attempt+1}/{max_retries}): {e}")
             time.sleep(2)
 
-    return []
+    return [], planner_tokens or None
 
 
 def main_query():
@@ -356,7 +360,7 @@ def main_query():
             question = get_question(ex)
             answer = get_answer(ex)
 
-            triples = get_query_plan_with_retry(
+            triples, planner_tokens = get_query_plan_with_retry(
                 question,
                 client,
                 max_retries=max(1, PLANNER_MAX_RETRIES),
@@ -367,6 +371,7 @@ def main_query():
                 "question": question,
                 "ground_truth_answer": answer,
                 "query_plan": triples,
+                "planner_tokens": planner_tokens,
             }
 
             if not first:

@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+from functools import lru_cache
 
 os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 os.environ["HF_HUB_BASE_URL"] = "https://hf-mirror.com"
@@ -10,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from utils.remote_emb import EmbeddingClient
+from utils.text import musique_passage_id
 
 try:
     from transformers import AutoTokenizer, AutoModelForSequenceClassification
@@ -722,39 +724,72 @@ def build_rerank_query(ex, qt, debug):
     return query, question, expr
 
 
+class PassageIndex:
+    def __init__(self, records):
+        self.passages = []
+        self.by_title = {}
+        self.vectors = None
+        seen = set()
+        for record in records:
+            if DATASET == "musique":
+                units = iter_paragraphs_musique(record)
+            else:
+                units = ((i, title, " ".join(sents))
+                         for i, title, sents in iter_context_units_2wiki_like(record))
+            for _, title, body in units:
+                key = (title, " ".join(body.split()))
+                if key in seen:
+                    continue
+                seen.add(key)
+                idx = len(self.passages)
+                passage_id = musique_passage_id(title, body) if DATASET == "musique" else title
+                self.passages.append({
+                    "title": title,
+                    "paragraph_idx": idx,
+                    "passage_id": passage_id,
+                    "context": f"{title} {body}".strip(),
+                })
+                self.by_title.setdefault(title, []).append((idx, body))
+
+    def search(self, expr, limit):
+        if not self.passages or limit <= 0:
+            return []
+        if self.vectors is None:
+            batches = []
+            for start in range(0, len(self.passages), 64):
+                texts = [p["context"] for p in self.passages[start:start + 64]]
+                batches.append(F.normalize(enc.encode(texts).float(), dim=1))
+            self.vectors = torch.cat(batches, dim=0)
+        query = F.normalize(enc.encode_one(expr).to(self.vectors), dim=0)
+        scores = self.vectors @ query
+        ranked = torch.argsort(scores, descending=True, stable=True)[:limit].tolist()
+        return [self.passages[i] for i in ranked]
+
+
+@lru_cache(maxsize=1)
+def _passage_index(path):
+    return PassageIndex(load_list_json(path))
+
+
+def _retrieve_passages(item, qt, debug, topk, reranker):
+    corpus = _passage_index(DATA_JSON)
+    rerank_query, _, expr = build_rerank_query(item, qt, debug)
+    candidates = corpus.search(expr, unres_top_similiar)
+    scores = _rerank_score_pairs(reranker, [(rerank_query, p["context"]) for p in candidates])
+    ranked = sorted(zip(candidates, scores), key=lambda pair: -pair[1])
+    evidence = [
+        dict(passage, similarity=float(score), sentence_similarity=float(score))
+        for passage, score in ranked[:max(1, int(topk))]
+    ]
+    return evidence, extract_union_keywords(qt, debug)
+
+
 def retrieve_2wiki_like(ex, qt, debug, topk, reranker, status):
-    expr = " ".join(str(qt.get(k) or "") for k in ("head", "relation", "tail"))
-    rerank_query, question, expr = build_rerank_query(ex, qt, debug)
-    passages = {}
-    for doc_idx, title, sents in iter_context_units_2wiki_like(ex):
-        context = f"{title} {' '.join(sents)}".strip()
-        if title not in passages:
-            passages[title] = {"title": title, "paragraph_idx": doc_idx, "passage_id": title,
-                "context": context, "similarity": text_sim(expr, context)}
-    cands = sorted(passages.values(), key=lambda ev: -ev["similarity"])[:unres_top_similiar]
-    scores = _rerank_score_pairs(reranker, [(rerank_query, ev["context"]) for ev in cands])
-    for ev, score in zip(cands, scores):
-        ev["similarity"] = float(score)
-        ev["sentence_similarity"] = float(score)
-    cands.sort(key=lambda ev: -ev["similarity"])
-    return cands[:max(1, int(topk))], extract_union_keywords(qt, debug)
+    return _retrieve_passages(ex, qt, debug, topk, reranker)
 
 
 def retrieve_musique(ex, qt, debug, topk, reranker):
-    rerank_query, question, expr = build_rerank_query(ex, qt, debug)
-    cands = []
-    for para_idx, title, txt in iter_paragraphs_musique(ex):
-        context = f"{title} {txt}".strip()
-        cands.append({"title": title, "paragraph_idx": para_idx, "passage_id": str(para_idx),
-            "context": context, "similarity": text_sim(expr, context)})
-    cands.sort(key=lambda ev: -ev["similarity"])
-    cands = cands[:unres_top_similiar]
-    scores = _rerank_score_pairs(reranker, [(rerank_query, ev["context"]) for ev in cands])
-    for ev, score in zip(cands, scores):
-        ev["similarity"] = float(score)
-        ev["sentence_similarity"] = float(score)
-    cands.sort(key=lambda ev: -ev["similarity"])
-    return cands[:max(1, int(topk))], extract_union_keywords(qt, debug)
+    return _retrieve_passages(ex, qt, debug, topk, reranker)
 
 
 import re
@@ -823,39 +858,30 @@ def _write_text_index_recall_stats():
 #     return sorted(passages.values(), key=lambda ev: -ev["similarity"])
 
 def collect_source_passages(ex, kg_triples):
+    corpus = _passage_index(DATA_JSON)
     passages = {}
-    if DATASET == "musique":
-        contexts = list(iter_paragraphs_musique(ex))
-    else:
-        contexts = [(idx, title, "") for idx, title, sents in iter_context_units_2wiki_like(ex)]
     for tri in kg_triples:
-        title = tri.get("title")
+        title = str(tri.get("title") or "").strip()
         evidence = str(tri.get("evidence") or "").strip()
         if not evidence:
             continue
-        evidence_key = " ".join(evidence.casefold().split())
-        for doc_idx, ctx_title, source in contexts:
-            if ctx_title != title:
-                continue
-            if DATASET == "musique":
-                quote = " ".join(re.findall(r"\w+", evidence.casefold()))
-                text = " ".join(re.findall(r"\w+", source.casefold()))
+        sources = corpus.by_title.get(title, [])
+        quote = " ".join(re.findall(r"\w+", evidence.casefold()))
+        for idx, body in sources:
+            if DATASET == "musique" or len(sources) > 1:
+                text = " ".join(re.findall(r"\w+", body.casefold()))
                 if not quote or f" {quote} " not in f" {text} ":
                     continue
-            passage_id = str(doc_idx) if DATASET == "musique" else title
-            key = (passage_id, evidence_key)
+            key = (idx, " ".join(evidence.casefold().split()))
             score = float(tri["rerank_score"])
-            record = {"title": title, "paragraph_idx": doc_idx, "passage_id": passage_id,
-                "context": evidence, "similarity": score, "sentence_similarity": score}
             if key not in passages or score > passages[key]["similarity"]:
-                passages[key] = record
+                passages[key] = dict(corpus.passages[idx], context=evidence,
+                                     similarity=score, sentence_similarity=score)
     return sorted(passages.values(), key=lambda ev: -ev["similarity"])
 
 
 def main_2():
-
-    kg = load_kg(KG_PATH)
-    id2ex = load_id2ex(DATASET, DATA_JSON)
+    _passage_index.cache_clear()
 
     reranker = build_reranker()
 
@@ -871,7 +897,6 @@ def main_2():
         qid = str(item.get("id"))
         query_triples = item.get("query_plan") or item.get("query_triples") or []
         debug = item.get("debug", {}) or {}
-        ex = id2ex.get(qid)
 
         support_map = build_phase1_support_map(item)
 
@@ -880,23 +905,20 @@ def main_2():
 
         phase2_triples = []
         for qi, qt in enumerate(query_triples):
-            candidate_evidences = []
             entity_keywords = []
             kg_triples = []
-            status = "unresolved"
-
-            if ex is not None:
-                status = "resolved" if is_resolved_triple(debug, qt, qi) else "unresolved"
-
-                if status == "resolved":
-                    kg_triples = support_map.get(int(qi), []) or []
-                    candidate_evidences = collect_source_passages(ex, kg_triples)
-                else:
-                    per_topk = TOPK_UNRESOLVED
-                    if DATASET in ("2wiki", "hotpotqa"):
-                        candidate_evidences, entity_keywords = retrieve_2wiki_like(ex, qt, debug, per_topk, reranker,status)
-                    else:
-                        candidate_evidences, entity_keywords = retrieve_musique(ex, qt, debug, per_topk, reranker)
+            status = "resolved" if is_resolved_triple(debug, qt, qi) else "unresolved"
+            if status == "resolved":
+                kg_triples = support_map.get(qi, [])
+                candidate_evidences = collect_source_passages(item, kg_triples)
+            elif DATASET in ("2wiki", "hotpotqa"):
+                candidate_evidences, entity_keywords = retrieve_2wiki_like(
+                    item, qt, debug, TOPK_UNRESOLVED, reranker, status
+                )
+            else:
+                candidate_evidences, entity_keywords = retrieve_musique(
+                    item, qt, debug, TOPK_UNRESOLVED, reranker
+                )
 
             phase2_triples.append(
                 {
@@ -916,6 +938,7 @@ def main_2():
                 "id": qid,
                 "question": item.get("question", ""),
                 "ground_truth_answer": item.get("ground_truth_answer", item.get("answer", "")),
+                "planner_tokens": item.get("planner_tokens"),
                 "triples_evidence": phase2_triples,
               
             }

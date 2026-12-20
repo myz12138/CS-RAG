@@ -2,8 +2,15 @@ import json
 import os
 import re
 import string
+import sys
+from pathlib import Path
 from tqdm import tqdm
 from openai import OpenAI
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from utils.text import musique_passage_id
 
 
 DATASET = os.getenv("DATASET", "2wiki")
@@ -11,6 +18,9 @@ DATASET = os.getenv("DATASET", "2wiki")
 API_KEY = os.getenv("OPENAI_API_KEY", "")
 BASE_URL = os.getenv("OPENAI_BASE_URL", "")
 MODEL_NAME = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+TOKEN_BUDGET = 8000 if DATASET == "musique" else 5000
+ANSWER_TOKEN_LIMIT = 128
+CHAT_OVERHEAD_TOKENS = 7
 
 DEFAULTS = {
     "2wiki": {
@@ -202,6 +212,37 @@ def build_prompt_from_phase2_item(item):
     return intro + "\n\n" + body
 
 
+def prepare_qa_input(item, encoding):
+    planner_tokens = item.get("planner_tokens")
+    if planner_tokens is None:
+        reserve = os.getenv("PLANNER_TOKEN_RESERVE")
+        if not reserve:
+            raise ValueError("Missing planner usage. Set PLANNER_TOKEN_RESERVE for saved plans.")
+        planner_tokens = int(reserve)
+    if not isinstance(planner_tokens, int) or planner_tokens < 0:
+        raise ValueError("Planner token count must be a nonnegative integer.")
+
+    limit = TOKEN_BUDGET - planner_tokens - ANSWER_TOKEN_LIMIT - CHAT_OVERHEAD_TOKENS
+    prompt = build_prompt_from_phase2_item(item)
+    if len(encoding.encode_ordinary(prompt)) <= limit:
+        return prompt, item
+
+    blocks = [dict(te, candidate_evidences=[]) for te in item["triples_evidence"]]
+    packed = dict(item, triples_evidence=blocks)
+    prompt = build_prompt_from_phase2_item(packed)
+    if len(encoding.encode_ordinary(prompt)) > limit:
+        raise ValueError(f"Question {item.get('id')} exceeds the token budget even without evidence.")
+    for source, block in zip(item["triples_evidence"], blocks):
+        for evidence in source["candidate_evidences"] or []:
+            block["candidate_evidences"].append(evidence)
+            candidate = build_prompt_from_phase2_item(packed)
+            if len(encoding.encode_ordinary(candidate)) > limit:
+                block["candidate_evidences"].pop()
+                return prompt, packed
+            prompt = candidate
+    return prompt, packed
+
+
 def compute_resolved_triple_ratio(item):
     triples = item.get("triples_evidence", []) or []
     if not isinstance(triples, list) or not triples:
@@ -219,16 +260,19 @@ def compute_resolved_triple_ratio(item):
 
 def compute_recall_at_5(item, ex):
     if DATASET == "musique":
-        gold = {str(p["idx"]) for p in ex.get("paragraphs", []) if p.get("is_supporting")}
+        gold = {
+            musique_passage_id(p.get("title") or "", p.get("paragraph_text") or "")
+            for p in ex.get("paragraphs", []) if p.get("is_supporting")
+        }
     else:
         gold = {str(fact[0]).strip() for fact in ex.get("supporting_facts", []) if isinstance(fact, (list, tuple)) and fact}
     scores = {}
     for te in item.get("triples_evidence", []):
         for ev in te.get("candidate_evidences", []):
             if DATASET == "musique":
-                key = ev.get("paragraph_idx")
+                key = ev.get("passage_id")
                 if key is None:
-                    raise ValueError("MuSiQue paragraph idx is missing. Run phase2 again.")
+                    raise ValueError("MuSiQue global passage ID is missing. Run phase2 again.")
                 key = str(key)
             else:
                 key = str(ev.get("title") or "").strip()
@@ -285,6 +329,9 @@ def main_ev():
     if DATASET == "2wiki":
         print("GT_SET_FILE_2WIKI:", GT_SET_FILE_2WIKI)
 
+    import tiktoken
+
+    encoding = tiktoken.encoding_for_model(MODEL_NAME)
     client = build_client()
     with open(PHASE1_JSON, "r", encoding="utf-8") as f:
         _items_1 = json.load(f)
@@ -324,12 +371,13 @@ def main_ev():
             gold_set = ensure_answer_list(gold_ans)
        
        
-        prompt = build_prompt_from_phase2_item(item)
+        prompt, qa_item = prepare_qa_input(item, encoding)
 
         resp = client.chat.completions.create(
             model=MODEL_NAME,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.0,
+            max_tokens=ANSWER_TOKEN_LIMIT,
         )
         pred = (resp.choices[0].message.content or "").strip()
 
@@ -340,7 +388,7 @@ def main_ev():
             f1 = f1_score(pred, gold_ans)
             best_gt = gold_ans
         resolved_ratio = compute_resolved_triple_ratio(item)
-        answer_supported = is_prediction_supported_by_evidence(pred, item)
+        answer_supported = is_prediction_supported_by_evidence(pred, qa_item)
         unsupported_rate = 1.0 - answer_supported
 
         total_em += em

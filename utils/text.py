@@ -1,4 +1,10 @@
+import hashlib
 import re
+
+
+def musique_passage_id(title, text):
+    key = f"{title.strip()}\0{' '.join(text.split())}"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
 def to_chunks(title2text, max_chars=600):
